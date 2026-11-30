@@ -40,3 +40,17 @@ export const tzktApiMap: Record<string, string> = {
   mainnet: 'https://api.tzkt.io',
   shadownet: 'https://api.shadownet.tzkt.io',
 };
+
+// ---------------------------------------------------------------------------
+// Sapling proving parameters
+// ---------------------------------------------------------------------------
+
+/**
+ * SHA-256 of the Sapling Groth16 proving parameters (the Zcash "sapling-spend.params" /
+ * "sapling-output.params" files shipped in dist/). The parameters are checked against
+ * these before the prover uses them, wherever they are loaded from.
+ */
+export const saplingParamsSha256 = {
+  spend: '8e48ffd23abb3a5fd9c5589204f32d9c31285a04b78096ba40a79b75677efc13',
+  output: '2f0ebbcbb9bb0bcffe95a397e7eba89c29eb4dde6191c339db88570e3f3fb0e4',
+};
