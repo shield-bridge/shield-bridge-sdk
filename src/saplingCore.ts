@@ -21,13 +21,17 @@ import {
   InMemorySpendingKey,
   InMemoryViewingKey,
   SaplingTransactionViewer,
+  initSapling,
+  preloadSaplingParams as loadVerifiedSaplingParams,
 } from '@tezos-x/octez.js-sapling';
 import { RpcClient } from '@tezos-x/octez.js-rpc';
 import { PrefixV2, b58Encode, bytesToString } from '@tezos-x/octez.js-utils';
-import * as sapling from '@airgap/sapling-wasm';
+import * as sapling from '@tezos-x/sapling-wasm';
+import { sha256 } from '@noble/hashes/sha2.js';
 import * as bip39 from 'bip39';
 import BigNumber from 'bignumber.js';
 
+import type { SaplingParamsSource } from '@tezos-x/octez.js-sapling';
 import type {
   SaplingContractDetails,
   ParametersSaplingTransaction as TaquitoSaplingTxParams,
@@ -48,6 +52,7 @@ import {
   clearForViewingKey,
   type BalanceViewer,
 } from './saplingBalanceCache.js';
+import { saplingParamsSha256 } from './constants.js';
 
 // Re-export the contract-details type so consumers can reference it
 export type { SaplingContractDetails };
@@ -65,7 +70,7 @@ const VIEWING_KEY_METHOD = 'viewingKey';
 // ---------------------------------------------------------------------------
 
 /**
- * Custom URLs for sapling parameters (set by consumer via setSaplingParamsUrl).
+ * Custom locations for sapling parameters (set by consumer via setSaplingParamsUrl).
  * When `null`, default resolution is used.
  */
 let saplingParamsUrls: { spend: string; output: string } | null = null;
@@ -76,52 +81,149 @@ let saplingParamsInitialized = false;
 /** In-flight loading promise (prevents duplicate loading) */
 let saplingParamsLoading: Promise<void> | null = null;
 
+/* eslint-disable no-restricted-globals */
+/** Browser web worker (has a script location) vs Node.js. */
+const workerLocation = (): Location | undefined =>
+  typeof self !== 'undefined'
+    ? (self as { location?: Location }).location
+    : undefined;
+/* eslint-enable no-restricted-globals */
+
 /**
- * Resolve the default sapling params URLs based on the runtime environment.
- * - Browser web worker: relative to the worker script URL
- * - Node.js:            relative to this file on disk
+ * Resolve the default sapling params locations based on the runtime environment.
+ * - Browser web worker: URLs relative to the worker script
+ * - Node.js:            files next to this file on disk
  */
 function getDefaultParamsUrls(): { spend: string; output: string } {
-  /* eslint-disable no-restricted-globals */
-  if (
-    typeof self !== 'undefined' &&
-    typeof (self as { location?: Location }).location !== 'undefined'
-  ) {
-    // Browser web worker — resolve relative to worker script URL
-    const base = (self as { location: Location }).location.href.replace(
-      /\/[^/]*$/,
-      '/',
-    );
+  const location = workerLocation();
+  if (location) {
+    const base = location.href.replace(/\/[^/]*$/, '/');
     return {
       spend: `${base}sapling-spend.params`,
       output: `${base}sapling-output.params`,
     };
   }
-  /* eslint-enable no-restricted-globals */
 
-  // Node.js — resolve relative to __filename
   // eslint-disable-next-line no-eval
-  const req = eval('require');
-  const path = req('path');
+  const path = eval('require')('path');
   const dir = path.dirname(__filename);
   return {
-    spend: `file://${path.join(dir, 'sapling-spend.params')}`,
-    output: `file://${path.join(dir, 'sapling-output.params')}`,
+    spend: path.join(dir, 'sapling-spend.params'),
+    output: path.join(dir, 'sapling-output.params'),
   };
 }
 
-/** Fetch sapling parameters from a URL */
-async function fetchParams(url: string): Promise<Buffer> {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`Failed to fetch params from ${url}: ${response.status}`);
+/**
+ * Describe our parameter locations to octez.js-sapling, which loads them and checks
+ * each file against its SHA-256 before the prover uses it. Without an explicit source
+ * it would download them from its own third-party mirror — the SDK always points it at
+ * the consumer-hosted copies instead.
+ *
+ * In Node.js a filesystem path or `file://` URL is read from disk (Node's fetch cannot
+ * read files); everything else is fetched.
+ */
+export function toSaplingParamsSource(
+  { spend, output }: { spend: string; output: string },
+  isNode: boolean = !workerLocation(),
+): SaplingParamsSource {
+  const digests = {
+    spendParamsSha256: saplingParamsSha256.spend,
+    outputParamsSha256: saplingParamsSha256.output,
+  };
+  const isHttp = (location: string) => /^https?:\/\//i.test(location);
+
+  if (isNode && !isHttp(spend) && !isHttp(output)) {
+    const toPath = (location: string): string => {
+      if (!location.startsWith('file://')) return location;
+      const pathname = decodeURIComponent(new URL(location).pathname);
+      // file:///C:/dir/file -> C:/dir/file
+      return /^\/[A-Za-z]:\//.test(pathname) ? pathname.slice(1) : pathname;
+    };
+    return {
+      spendParamsPath: toPath(spend),
+      outputParamsPath: toPath(output),
+      ...digests,
+    };
   }
-  const arrayBuffer = await response.arrayBuffer();
-  return Buffer.from(arrayBuffer);
+  return { spendParamsUrl: spend, outputParamsUrl: output, ...digests };
 }
 
 /**
- * Initialize sapling parameters (lazy load from CDN / disk if not bundled).
+ * Make a local-file source loadable from inside the bundled Node worker.
+ *
+ * octez.js-sapling reads local files through a computed `require()`, which a bundler
+ * cannot resolve — in dist/saplingWorker.cjs it fails with "Cannot find module
+ * 'node:fs/promises'". So read the files here and hand them over as object URLs; the
+ * library fetches those and still checks them against the digests. `release()` frees
+ * them once loading is done.
+ *
+ * Any other source is passed through, as is a file source when there is no host
+ * `require` (an unbundled ES module, where the library's own file reading works).
+ */
+function asLoadableSource(source: SaplingParamsSource): {
+  params: SaplingParamsSource;
+  release: () => void;
+} {
+  const passthrough = { params: source, release: () => {} };
+  if (!source.spendParamsPath || !source.outputParamsPath) return passthrough;
+
+  let readFileSync: (file: string) => BlobPart;
+  try {
+    // eslint-disable-next-line no-eval
+    ({ readFileSync } = eval('require')('fs'));
+  } catch {
+    return passthrough;
+  }
+  const [spendParamsUrl, outputParamsUrl] = [
+    source.spendParamsPath,
+    source.outputParamsPath,
+  ].map((file) => URL.createObjectURL(new Blob([readFileSync(file)])));
+  return {
+    params: {
+      spendParamsUrl,
+      outputParamsUrl,
+      spendParamsSha256: saplingParamsSha256.spend,
+      outputParamsSha256: saplingParamsSha256.output,
+    },
+    release: () => {
+      URL.revokeObjectURL(spendParamsUrl);
+      URL.revokeObjectURL(outputParamsUrl);
+    },
+  };
+}
+
+/**
+ * octez.js-sapling verifies the parameter files with WebCrypto, which browsers only
+ * expose on secure origins (https / localhost). On a plain-http origin — LAN testing,
+ * where the app runs as a session-only account — provide the one call it needs, backed
+ * by a pure-JS SHA-256, so the parameters are still verified there. A no-op wherever
+ * `crypto.subtle` exists.
+ */
+export function ensureSha256Digest(): void {
+  const webCrypto = globalThis.crypto as { subtle?: unknown } | undefined;
+  if (!webCrypto || webCrypto.subtle) return;
+  Object.defineProperty(webCrypto, 'subtle', {
+    configurable: true,
+    value: {
+      async digest(algorithm: string, data: ArrayBuffer | ArrayBufferView) {
+        if (algorithm !== 'SHA-256') {
+          throw new Error(`Unsupported digest algorithm: ${algorithm}`);
+        }
+        const bytes = ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+          : new Uint8Array(data);
+        const hash = sha256(bytes);
+        return hash.buffer.slice(
+          hash.byteOffset,
+          hash.byteOffset + hash.byteLength,
+        );
+      },
+    },
+  });
+}
+
+/**
+ * Initialize sapling parameters (lazy load from the consumer's origin / disk).
  * Called automatically before any proof generation.
  */
 const initSaplingParams = async (): Promise<void> => {
@@ -130,16 +232,20 @@ const initSaplingParams = async (): Promise<void> => {
 
   saplingParamsLoading = (async () => {
     try {
-      const urls = saplingParamsUrls ?? getDefaultParamsUrls();
       console.log('Loading sapling parameters...');
       const startTime = Date.now();
 
-      const [spendParams, outputParams] = await Promise.all([
-        fetchParams(urls.spend),
-        fetchParams(urls.output),
-      ]);
+      ensureSha256Digest();
+      const { params, release } = asLoadableSource(
+        toSaplingParamsSource(saplingParamsUrls ?? getDefaultParamsUrls()),
+      );
+      try {
+        await initSapling({ params });
+        await loadVerifiedSaplingParams();
+      } finally {
+        release();
+      }
 
-      await sapling.initParameters(spendParams, outputParams);
       saplingParamsInitialized = true;
       console.log(`Sapling parameters loaded in ${Date.now() - startTime}ms`);
     } catch (error) {
@@ -558,7 +664,7 @@ const noteMemo = (m: Uint8Array): string => {
 };
 const noteAddress = (a: Uint8Array): string =>
   b58Encode(a, PrefixV2.SaplingAddress);
-const rcmHex = (r: Uint8Array): string => Buffer.from(r).toString('hex');
+const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
 
 /** A raw note as returned by SaplingTransactionViewer.getIncomingAndOutgoingTransactionsRaw(). */
 export interface RawSaplingNote {
@@ -570,10 +676,21 @@ export interface RawSaplingNote {
 }
 
 /**
+ * What makes two decrypted notes the SAME note: its commitment trapdoor (rcm), recipient and
+ * value together — the inputs of the note commitment.
+ *
+ * The rcm alone is not enough. Transactions built before the GHSA-6r9w-cxjj-5776 fix
+ * (octez.js-sapling <= 25.0.1) drew ONE rcm per transaction, so a payment to someone else
+ * carries the same rcm as your own change from that transaction, and those stay on chain.
+ */
+const noteKey = (t: RawSaplingNote): string =>
+  `${hex(t.randomCommitmentTrapdoor)}:${hex(t.paymentAddress)}:${hex(t.value)}`;
+
+/**
  * Format raw incoming/outgoing notes and tag the "self-sent" set. A note you created to YOURSELF
- * (change, or a shield to your own address) is decryptable as BOTH receiver and sender, so it shows
- * up in the incoming AND outgoing lists with the SAME commitment trapdoor (rcm). Matching by rcm
- * flags that set EXACTLY — no address/value/memo guessing — so the app can separate real
+ * (change, or a shield to your own address) is decryptable as BOTH receiver and sender, so the
+ * same note shows up in the incoming AND outgoing lists. Matching the notes themselves (see
+ * noteKey) flags that set EXACTLY — no address or memo heuristics — so the app can separate real
  * receives/sends from internal change no matter which diversified address the change went to.
  * Pure + exported for unit testing.
  */
@@ -581,25 +698,21 @@ export function notesToHistory(raw: {
   incoming: RawSaplingNote[];
   outgoing: RawSaplingNote[];
 }) {
-  const incomingRcm = new Set(
-    raw.incoming.map((t) => rcmHex(t.randomCommitmentTrapdoor)),
-  );
-  const outgoingRcm = new Set(
-    raw.outgoing.map((t) => rcmHex(t.randomCommitmentTrapdoor)),
-  );
+  const incomingNotes = new Set(raw.incoming.map(noteKey));
+  const outgoingNotes = new Set(raw.outgoing.map(noteKey));
   return {
     incoming: raw.incoming.map((t) => ({
       value: noteValue(t.value),
       memo: noteMemo(t.memo),
       paymentAddress: noteAddress(t.paymentAddress),
       isSpent: !!t.isSpent,
-      isChange: outgoingRcm.has(rcmHex(t.randomCommitmentTrapdoor)),
+      isChange: outgoingNotes.has(noteKey(t)),
     })),
     outgoing: raw.outgoing.map((t) => ({
       value: noteValue(t.value),
       memo: noteMemo(t.memo),
       paymentAddress: noteAddress(t.paymentAddress),
-      isChange: incomingRcm.has(rcmHex(t.randomCommitmentTrapdoor)),
+      isChange: incomingNotes.has(noteKey(t)),
     })),
   };
 }

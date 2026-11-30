@@ -82,8 +82,10 @@ The Shield Bridge smart contract consolidates all underlying sapling shielded po
 
 ### Prerequisites
 
-- Node.js >= v18
+- Node.js >= v22
 - npm or yarn
+- `@tezos-x/octez.js` 25.0.2 or later in your app. The SDK and the `TezosToolkit` you pass
+  it must be on the same octez.js release line — 1.x and 25.x packages cannot be mixed.
 
 ### Install via npm
 
@@ -886,8 +888,8 @@ const shieldBridge = new ShieldBridgeSDK({
   shieldBridgeContract: 'KT1...', // Custom contract (optional)
   contractArchitecture: '2', // '2' for Factory (default), '1' for legacy Map
 
-  // Sapling params CDN
-  saplingParamsUrl: 'https://cdn.shieldbridge.xyz/sapling-params/', // Custom CDN URL
+  // Where to load the proving parameters from (optional — see "saplingParamsUrl" below)
+  saplingParamsUrl: 'https://cdn.shieldbridge.xyz/sapling-params/',
 
   // Transaction settings
   minConfirmations: 2, // Wait for 2 confirmations (default: 1)
@@ -906,6 +908,20 @@ const shieldBridge = new ShieldBridgeSDK({
 ```
 
 ### Configuration Details
+
+#### `saplingParamsUrl`
+
+Proof generation needs the two Sapling proving-parameter files (`sapling-spend.params`,
+~46 MB, and `sapling-output.params`, ~3.4 MB). The SDK ships both in its `dist/` folder and
+loads them lazily on the first proof:
+
+- **Browser:** from your own origin — bundlers (Vite, webpack 5) emit them as assets next to
+  the worker. No third-party request is made.
+- **Node.js:** from disk, next to the SDK's worker bundle.
+
+Set `saplingParamsUrl` to a base URL (or, in Node.js, a directory) to host the same two files
+elsewhere. Wherever they come from, each file is checked against its pinned SHA-256 before the
+prover uses it, so a mirror cannot substitute different parameters.
 
 #### `minConfirmations`
 

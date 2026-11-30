@@ -42,7 +42,13 @@ export function validateAmount(
   amount: AmountInput,
   context: string = 'Amount',
 ): void {
-  const bn = new BigNumber(amount.toString());
+  let bn: BigNumber;
+  try {
+    bn = new BigNumber(amount.toString());
+  } catch {
+    // bignumber.js v10 throws on unparseable input instead of returning NaN
+    throw new Error(`${context} must be a valid number, got NaN`);
+  }
   if (bn.isNaN()) {
     throw new Error(`${context} must be a valid number, got NaN`);
   }
