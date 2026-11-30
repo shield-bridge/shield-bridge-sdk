@@ -664,7 +664,7 @@ const noteMemo = (m: Uint8Array): string => {
 };
 const noteAddress = (a: Uint8Array): string =>
   b58Encode(a, PrefixV2.SaplingAddress);
-const rcmHex = (r: Uint8Array): string => Buffer.from(r).toString('hex');
+const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
 
 /** A raw note as returned by SaplingTransactionViewer.getIncomingAndOutgoingTransactionsRaw(). */
 export interface RawSaplingNote {
@@ -676,10 +676,21 @@ export interface RawSaplingNote {
 }
 
 /**
+ * What makes two decrypted notes the SAME note: its commitment trapdoor (rcm), recipient and
+ * value together — the inputs of the note commitment.
+ *
+ * The rcm alone is not enough. Transactions built before the GHSA-6r9w-cxjj-5776 fix
+ * (octez.js-sapling <= 25.0.1) drew ONE rcm per transaction, so a payment to someone else
+ * carries the same rcm as your own change from that transaction, and those stay on chain.
+ */
+const noteKey = (t: RawSaplingNote): string =>
+  `${hex(t.randomCommitmentTrapdoor)}:${hex(t.paymentAddress)}:${hex(t.value)}`;
+
+/**
  * Format raw incoming/outgoing notes and tag the "self-sent" set. A note you created to YOURSELF
- * (change, or a shield to your own address) is decryptable as BOTH receiver and sender, so it shows
- * up in the incoming AND outgoing lists with the SAME commitment trapdoor (rcm). Matching by rcm
- * flags that set EXACTLY — no address/value/memo guessing — so the app can separate real
+ * (change, or a shield to your own address) is decryptable as BOTH receiver and sender, so the
+ * same note shows up in the incoming AND outgoing lists. Matching the notes themselves (see
+ * noteKey) flags that set EXACTLY — no address or memo heuristics — so the app can separate real
  * receives/sends from internal change no matter which diversified address the change went to.
  * Pure + exported for unit testing.
  */
@@ -687,25 +698,21 @@ export function notesToHistory(raw: {
   incoming: RawSaplingNote[];
   outgoing: RawSaplingNote[];
 }) {
-  const incomingRcm = new Set(
-    raw.incoming.map((t) => rcmHex(t.randomCommitmentTrapdoor)),
-  );
-  const outgoingRcm = new Set(
-    raw.outgoing.map((t) => rcmHex(t.randomCommitmentTrapdoor)),
-  );
+  const incomingNotes = new Set(raw.incoming.map(noteKey));
+  const outgoingNotes = new Set(raw.outgoing.map(noteKey));
   return {
     incoming: raw.incoming.map((t) => ({
       value: noteValue(t.value),
       memo: noteMemo(t.memo),
       paymentAddress: noteAddress(t.paymentAddress),
       isSpent: !!t.isSpent,
-      isChange: outgoingRcm.has(rcmHex(t.randomCommitmentTrapdoor)),
+      isChange: outgoingNotes.has(noteKey(t)),
     })),
     outgoing: raw.outgoing.map((t) => ({
       value: noteValue(t.value),
       memo: noteMemo(t.memo),
       paymentAddress: noteAddress(t.paymentAddress),
-      isChange: incomingRcm.has(rcmHex(t.randomCommitmentTrapdoor)),
+      isChange: incomingNotes.has(noteKey(t)),
     })),
   };
 }
