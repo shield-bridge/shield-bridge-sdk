@@ -12,16 +12,6 @@ const sharedPlugins = () => [
   new webpack.IgnorePlugin({
     resourceRegExp: /bip39\/src$/,
   }),
-  // Replace bundled sapling parameters (~65MB) with small stubs.
-  // Parameters are loaded lazily from disk/CDN at runtime instead.
-  new webpack.NormalModuleReplacementPlugin(
-    /saplingOutputParams$/,
-    path.resolve(__dirname, 'src/stubs/saplingOutputParams.cjs'),
-  ),
-  new webpack.NormalModuleReplacementPlugin(
-    /saplingSpendParams$/,
-    path.resolve(__dirname, 'src/stubs/saplingSpendParams.cjs'),
-  ),
 ];
 
 const minimizer = () => [
@@ -78,6 +68,13 @@ const nodeConfig = {
   node: {
     __filename: false,
     __dirname: false,
+  },
+  // Load the wasm prover from node_modules instead of inlining it: its Node glue
+  // reaches `crypto` through a computed require(), which a bundle cannot resolve
+  // ("Cannot find module 'crypto'" on the first random draw). It is a dependency of
+  // this package, so it is always installed next to the bundle.
+  externals: {
+    '@tezos-x/sapling-wasm': 'commonjs @tezos-x/sapling-wasm',
   },
   optimization: {
     minimize: true,

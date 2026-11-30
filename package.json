@@ -4,7 +4,7 @@
   "description": "Shield Bridge SDK",
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "main": "dist/index.js",
   "module": "dist/index.js",
@@ -20,7 +20,7 @@
   ],
   "scripts": {
     "build": "tsc",
-    "postbuild": "webpack --config webpack.config.cjs && node scripts/extract-sapling-params.cjs",
+    "postbuild": "webpack --config webpack.config.cjs && node scripts/sapling-params.cjs dist",
     "prebuild": "rimraf dist",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -44,16 +44,17 @@
   "author": "andrewkishino@gmail.com",
   "license": "MIT",
   "dependencies": {
-    "@airgap/sapling-wasm": "^0.0.9",
+    "@noble/hashes": "2.2.0",
     "@stablelib/nacl": "^1.0.4",
     "@stablelib/random": "^1.0.2",
     "blakejs": "^1.2.1",
-    "@tezos-x/octez.js": "^1.0.0",
-    "@tezos-x/octez.js-rpc": "^1.0.0",
-    "@tezos-x/octez.js-sapling": "^1.0.0",
-    "@tezos-x/octez.js-signer": "^1.0.0",
-    "@tezos-x/octez.js-utils": "^1.0.0",
-    "bignumber.js": "^9.3.1",
+    "@tezos-x/octez.js": "^25.0.2",
+    "@tezos-x/octez.js-rpc": "^25.0.2",
+    "@tezos-x/octez.js-sapling": "^25.0.2",
+    "@tezos-x/octez.js-signer": "^25.0.2",
+    "@tezos-x/octez.js-utils": "^25.0.2",
+    "@tezos-x/sapling-wasm": "1.0.1",
+    "bignumber.js": "^10.0.2",
     "bip39": "^3.1.0",
     "buffer": "^6.0.3",
     "comlink": "^4.4.2",

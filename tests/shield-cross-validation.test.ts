@@ -22,6 +22,7 @@ import {
   InMemorySpendingKey,
   SaplingToolkit,
 } from '@tezos-x/octez.js-sapling';
+import { useLocalSaplingParams } from './helpers/saplingParams';
 
 // Deterministic BIP39 "zero" mnemonic — standard test vector.
 const TEST_MNEMONIC =
@@ -60,6 +61,7 @@ let recipientZet1: string;
 let toolkit: SaplingToolkit;
 
 beforeAll(async () => {
+  await useLocalSaplingParams();
   const signer = await InMemorySpendingKey.fromMnemonic(TEST_MNEMONIC);
   const viewer = await signer.getSaplingViewingKeyProvider();
   ({ address: recipientZet1 } = await viewer.getAddress());
